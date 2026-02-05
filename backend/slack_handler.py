@@ -6,6 +6,7 @@ import re
 
 from slack_bolt.adapter.socket_mode.async_handler import AsyncSocketModeHandler
 from slack_bolt.async_app import AsyncApp
+from slack_bolt.authorization import AuthorizeResult
 from slack_sdk.web.async_client import AsyncWebClient
 
 from .config import SLACK_APP_TOKEN, SLACK_BOT_TOKEN
@@ -14,12 +15,49 @@ from .websocket_server import server as ws_server
 
 logger = logging.getLogger(__name__)
 
-# Initialize Slack Bolt app
-# For single-workspace apps, we use token_verification_enabled=False
-# and rely on Socket Mode's built-in verification
+# Cached AuthorizeResult from auth.test
+_authorize_result: AuthorizeResult | None = None
+
+
+async def authorize(**kwargs) -> AuthorizeResult:
+    """Authorize requests using the static bot token.
+
+    Calls auth.test once on first request and caches the result.
+    Accepts **kwargs because Bolt passes various context parameters.
+    """
+    global _authorize_result
+
+    if _authorize_result is None:
+        client = AsyncWebClient(token=SLACK_BOT_TOKEN)
+        auth_response = await client.auth_test()
+        logger.info(f"auth.test response: {auth_response}")
+
+        _authorize_result = AuthorizeResult.from_auth_test_response(
+            auth_test_response=auth_response,
+            bot_token=SLACK_BOT_TOKEN,
+        )
+
+        logger.info(f"_authorize_result response: {_authorize_result}")
+
+    return _authorize_result
+
+
+async def authorize2(enterprise_id, team_id, logger):
+    """Simple authorizer for single-workspace Socket Mode apps."""
+    return AuthorizeResult.from_auth_test_response(
+        auth_test_response={
+            "ok": True,
+            "bot_id": "jolanda",
+        },
+        bot_token=SLACK_BOT_TOKEN,
+    )
+
+
+# Initialize Slack Bolt app with custom authorize function
 app = AsyncApp(
     token=SLACK_BOT_TOKEN,
-    token_verification_enabled=False,
+    authorize=authorize,
+    installation_store=None,
 )
 
 # Cache for user names
@@ -82,10 +120,8 @@ async def handle_presence_change(event):
     """Handle user presence changes - announce when users come online/offline."""
     user = event.get("user", {})
     user_id = user.get("id", "")
-    presence = user.get("profile", {}).get("status_text", "")
 
     # This event structure may vary - check for presence field
-    # In some cases it's in a different location
     if "presence" in event:
         presence_status = event["presence"]
     elif "presence" in user:
@@ -96,7 +132,6 @@ async def handle_presence_change(event):
 
     user_name = await get_user_name(user_id)
     status = "online" if presence_status == "active" else "away"
-
     announcement = f"{user_name} is now {status}"
     logger.info(f"Presence change: {announcement}")
 
@@ -130,6 +165,9 @@ async def handle_message(event):
 
 async def start_slack_handler():
     """Start the Slack Socket Mode handler."""
+    # Verify authentication on startup
+    # await authorize()
+    # logger.info("Slack authorization successful")
     handler = AsyncSocketModeHandler(app, SLACK_APP_TOKEN)
     logger.info("Starting Slack Socket Mode handler...")
     await handler.start_async()
